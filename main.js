@@ -381,6 +381,23 @@ export function initGame(isRespawn = false, isExplicitRetry = false) {
         NetworkManager.slots[0].face = customFace;
     }
 
+    // ★ 【リスタート時の残留キュー・弾幕パージ】（2026-12-22 監査 L14 対応／
+    // 2026-12-22 デバッグで適用範囲を是正）
+    // 前試合の取得/ドロップイベントが新試合開始直後に送信され、新ワールドの
+    // 同座標の餌を消す経路と、前試合の弾幕が残る経路を塞ぐ。
+    // ※ 当初このパージは下の !isRespawn（フル初期化）ブロック内にあったため、
+    // リトライ（initGame(true, true) = リスポーン経路）では実行されず、弾幕と
+    // 保留キューが前試合から残り続けた。パージはワールド再生成を伴わない軽い
+    // 処理なので、フル初期化・リスポーンの全経路で必ず実行する。
+    // ※ purge() は送信インターバルまで止めるため、ここではキュー専用の
+    // purgePendingQueues() を使う（同期は止めない）。
+    if (typeof NetBroadcaster !== 'undefined' && typeof NetBroadcaster.purgePendingQueues === 'function') {
+        NetBroadcaster.purgePendingQueues();
+    }
+    if (typeof Danmaku !== 'undefined' && typeof Danmaku.clear === 'function') {
+        Danmaku.clear();
+    }
+
     if (!isRespawn) {
         // ★ 【ソロ時のワールドシード多様化】（2026-12-22 監査 L9 対応）
         // シードはルーム作成時にだけランダム化され、ソロでは既定値 12345678 の
@@ -394,17 +411,7 @@ export function initGame(isRespawn = false, isExplicitRetry = false) {
         world.clear();
         collisionEngine.clear();
 
-        // ★ 【リスタート時の残留キュー・弾幕パージ】（2026-12-22 監査 L14 対応）
-        // 前試合の取得/ドロップイベントが新試合開始直後に送信され、新ワールドの
-        // 同座標の餌を消す経路と、前試合の弾幕が残る経路を塞ぐ。
-        // ※ purge() は送信インターバルまで止めるため、ここではキュー専用の
-        // purgePendingQueues() を使う（同期は止めない）。
-        if (typeof NetBroadcaster !== 'undefined' && typeof NetBroadcaster.purgePendingQueues === 'function') {
-            NetBroadcaster.purgePendingQueues();
-        }
-        if (typeof Danmaku !== 'undefined' && typeof Danmaku.clear === 'function') {
-            Danmaku.clear();
-        }
+        // （残留キュー・弾幕のパージは initGame 冒頭の全経路共通処理へ移動済み）
 
         allSnakes.length = 0;
         allSnakes.push(player);
