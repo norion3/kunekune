@@ -1,5 +1,16 @@
 // ==============================================================================
 // 『くねくねバトル オンライン』AgentSDK公式マルチプレイ通信マネージャー (network.js)
+// v41.0.0 ホスト不在検知の適正化＆決定性ホスト選出（3人以上の異常終了移行修正）版:
+// ・【ウォッチドッグのリセットをホスト由来パケットのみに限定】
+// 　旧実装は受信パケット全般で生存タイマーをリセットしていたため、3人以上では
+// 　ゲスト同士の P パケットが互いのタイマーをリセットし続け、ホスト異常終了時に
+// 　誰も昇格しない不具合があった。ホスト由来の判定は、P は送信者本人タプル
+// 　（先頭要素）のホストフラグ、ROOM_MEMBERS_SYNC / START_GAME / SYS_ALERT は
+// 　ホスト端末のみが送信する種別であることによる
+// ・【決定性のある後継者選出（二重昇格防止）】
+// 　ホスト不在が確定したら、生存中の人ゲストのうち最小スロットが最優先で昇格し、
+// 　他は順位×2.5秒だけ待機する。最優先候補が昇格すれば、そのホストパケットで
+// 　全員の不在状態が解消されるため、ホストが2人になることはない
 // v40.0.0 弾幕表示責務一本化＆重複発火完全根絶版:
 // ・【弾幕表示責務の一元化（net_handlers.js 一本化）】
 // 　KILL_ALERT および定期パケット内チャット（packet.ch）受信時、
@@ -44,6 +55,14 @@ import { SNAKE_COLORS, MAX_PLAYERS, MAX_AIS, calcDeathDropTotal } from './consta
  */
 const _recentlyExitedRoomIds = new Set();
 const MAX_RECENT_ROOM_CACHE = 20;
+
+// ★ ホスト選出（後継者決定）パラメータ
+// PEER_LIVENESS_MS: この時間内に本人タプル（P先頭）を受信した端末を「生存」とみなす。
+// P は 100ms 間隔で全員が送信するため、4秒は十分に余裕のある窓である
+// ELECTION_STEP_MS: 選出順位が1つ下がるごとに昇格を遅らせる間隔。
+// 上位候補が昇格してホストパケットを送り始めれば、下位候補の不在状態は解消され昇格しない
+const PEER_LIVENESS_MS = 4000;
+const ELECTION_STEP_MS = 2500;
 
 function addRecentlyExitedRoomId(roomId) {
     if (!roomId) return;
@@ -138,6 +157,8 @@ export const NetworkManager = {
     _watchdogIntervalId: null,
     _lastHostPacketTime: 0,
     _hasReceivedFirstHostPacket: false,
+    _lastPeerPacketAt: {},  // ★ スロット別・他端末本人タプルの最終受信時刻（ホスト選出の生存判定用）
+    _hostVacantSince: 0,    // ★ ホスト不在が確定した時刻（0 = 不在ではない）
     _isPromoting: false,
     _isSurrenderLocked: false, // ★ スプリットブレイン降格時の送信一時停止フラグ
 
@@ -714,8 +735,12 @@ export const NetworkManager = {
             Menu.updateParticipants(this.slots.filter(s => !s.isAI));
 
             if (isHostExited) {
-                console.warn('[NetworkManager] ホストが退出しました。自律ホスト昇格を実行します。');
-                this.promoteToHost();
+                console.warn('[NetworkManager] ホストが退出しました。後継者選出を開始します。');
+                // ★ 全員が即時昇格すると二重ホストになるため、退室イベントでも選出経由にする。
+                // 不在を即時確定させて選出チェックを即実行するので、最小スロットの
+                // 生存ゲストはその場で昇格し（従来どおり高速）、それ以外は選出の待機に入る
+                if (this._hostVacantSince === 0) this._hostVacantSince = performance.now();
+                this._checkHostVacancy();
             }
         }
     },
@@ -724,6 +749,7 @@ export const NetworkManager = {
         this._stopHostWatchdog();
         this._lastHostPacketTime = performance.now();
         this._hasReceivedFirstHostPacket = false;
+        this._hostVacantSince = 0;
 
         this._watchdogIntervalId = setInterval(() => {
             if (!this.isMultiplayerActive || this.isHost) {
@@ -731,14 +757,84 @@ export const NetworkManager = {
                 return;
             }
 
-            const elapsed = performance.now() - this._lastHostPacketTime;
-            const timeoutThreshold = this._hasReceivedFirstHostPacket ? 5000 : 8000;
-
-            if (elapsed > timeoutThreshold) {
-                console.warn(`[NetworkManager] ホストからのパケット途絶検知 (${Math.round(elapsed)}ms)。自律ホスト昇格を実行`);
-                this.promoteToHost();
-            }
+            this._checkHostVacancy();
         }, 500);
+    },
+
+    // =========================================================================
+    // ★ 【ホスト不在の確定＆決定性のある後継者選出（二重昇格防止）】
+    // ホスト由来パケットが閾値時間途絶したら「不在」を確定し、選出フェーズへ移る。
+    // 選出では、生存中の人ゲスト（スロット昇順）の中で自分の順位を求め、
+    // 順位×ELECTION_STEP_MS だけ待ってから昇格する。最優先候補（最小スロット）が
+    // 昇格すれば、そのホストパケット受信で全員の _hostVacantSince が解消されるため、
+    // 複数ゲストが同時に昇格してホストが2人になることはない。
+    // 最優先候補も同時に落ちていた場合は、その生存判定（PEER_LIVENESS_MS）が
+    // 切れた時点で順位が繰り上がり、次の候補が昇格する。
+    // =========================================================================
+    _checkHostVacancy() {
+        if (!this.isMultiplayerActive || this.isHost) return;
+        const now = performance.now();
+
+        if (this._hostVacantSince === 0) {
+            const elapsed = now - this._lastHostPacketTime;
+            const timeoutThreshold = this._hasReceivedFirstHostPacket ? 5000 : 8000;
+            if (elapsed <= timeoutThreshold) return;
+            this._hostVacantSince = now;
+            console.warn(`[NetworkManager] ホストからのパケット途絶検知 (${Math.round(elapsed)}ms)。ホスト不在を確定し、後継者選出を開始します`);
+        }
+
+        const rank = this._electionRank(now);
+        const vacantFor = now - this._hostVacantSince;
+        if (vacantFor >= rank * ELECTION_STEP_MS) {
+            console.warn(`[NetworkManager] 後継者選出により自律ホスト昇格を実行します (選出順位: ${rank}, 不在継続: ${Math.round(vacantFor)}ms)`);
+            this.promoteToHost();
+        }
+    },
+
+    // =========================================================================
+    // ★ 【選出順位の算出】生存中の人ゲストをスロット昇順に並べたときの自分の順位
+    // 生存判定: 自分自身は常に生存。 他端末は PEER_LIVENESS_MS 以内に本人タプル
+    // （P パケット先頭要素）を受信していること。スロット表で AI 枠になっている
+    // スロットは候補から除外する
+    // =========================================================================
+    _electionRank(now) {
+        const alive = [];
+        for (let i = 1; i < MAX_PLAYERS; i++) {
+            const s = this.slots[i];
+            if (!s || s.isAI || (!s.clientId && !s.userId)) continue;
+            if (i === this.mySlot) {
+                alive.push(i);
+                continue;
+            }
+            const last = this._lastPeerPacketAt[i] || 0;
+            if (now - last <= PEER_LIVENESS_MS) alive.push(i);
+        }
+        alive.sort((a, b) => a - b);
+        const rank = alive.indexOf(this.mySlot);
+        return rank === -1 ? alive.length : rank;
+    },
+
+    // =========================================================================
+    // ★ 【ホスト由来パケットの判定】ウォッチドッグのリセット可否を決める
+    // ・P / POS: 送信者本人タプル（先頭要素）のホストフラグ（Bit 2）で判定する。
+    // 　ゲストの P（ゲスト同士の生存確認）ではリセットしないことが本修正の核心
+    // ・ROOM_MEMBERS_SYNC / SYNC_MEMBERS / START_GAME / SYS_ALERT:
+    // 　いずれもホスト端末のみが送信する種別であるため、ホスト由来とみなす
+    // =========================================================================
+    _isHostOriginatedPacket(packet, eventType) {
+        if (!packet) return false;
+        if (eventType === 'ROOM_MEMBERS_SYNC' || eventType === 'SYNC_MEMBERS' ||
+            eventType === 'START_GAME' || eventType === 'SYS_ALERT') {
+            return true;
+        }
+        if (eventType === 'P' || eventType === 'POS') {
+            const list = packet.l || packet.list;
+            if (Array.isArray(list) && list.length > 0) {
+                const first = decodeTupleToSnake(list[0]);
+                if (first && first.isHost) return true;
+            }
+        }
+        return false;
     },
 
     _stopHostWatchdog() {
@@ -755,6 +851,7 @@ export const NetworkManager = {
         if (this._isPromoting || this.isHost) return;
         this._isPromoting = true;
         this._stopHostWatchdog();
+        this._hostVacantSince = 0;
 
         this.isHost = true;
         this._isSurrenderLocked = false;
@@ -852,8 +949,19 @@ export const NetworkManager = {
             if (!packet) return;
 
             const eventType = packet.e || packet.event;
-            this._lastHostPacketTime = performance.now();
-            this._hasReceivedFirstHostPacket = true;
+
+            // =========================================================================
+            // ★ 【ウォッチドッグのリセットはホスト由来パケットのみに限定】
+            // 旧実装は受信パケット全般で _lastHostPacketTime をリセットしていたため、
+            // 3人以上ではゲスト同士の P パケットが互いのウォッチドッグをリセットし続け、
+            // ホスト異常終了時に誰も昇格しない不具合があった（デバッグ S3 で実測）。
+            // ホスト由来パケットを受信したら不在状態（_hostVacantSince）も解消する
+            // =========================================================================
+            if (this._isHostOriginatedPacket(packet, eventType)) {
+                this._lastHostPacketTime = performance.now();
+                this._hasReceivedFirstHostPacket = true;
+                this._hostVacantSince = 0;
+            }
 
             // =========================================================================
             // ★ 【撃破アラート受信ハンドラ（被撃破判定完全同期）】
@@ -929,6 +1037,14 @@ export const NetworkManager = {
 
                 const incomingList = packet.l || packet.list;
                 if (Array.isArray(incomingList)) {
+                    // ★ 送信者本人タプル（先頭要素）からスロット別の生存時刻を記録する
+                    // （ホスト選出 _electionRank の生存判定に使用。ホストのタプルは Slot 0 のため対象外）
+                    if (incomingList.length > 0) {
+                        const senderTuple = decodeTupleToSnake(incomingList[0]);
+                        if (senderTuple && senderTuple.slot >= 1 && senderTuple.slot < MAX_PLAYERS && !senderTuple.isAI) {
+                            this._lastPeerPacketAt[senderTuple.slot] = performance.now();
+                        }
+                    }
                     for (let i = 0; i < incomingList.length; i++) {
                         const decoded = decodeTupleToSnake(incomingList[i]);
                         if (decoded) {
@@ -1087,6 +1203,8 @@ export const NetworkManager = {
         NetBroadcaster.purge();
         this._lastHostPacketTime = 0;
         this._hasReceivedFirstHostPacket = false;
+        this._lastPeerPacketAt = {};
+        this._hostVacantSince = 0;
         this._isPromoting = false;
         this._isSurrenderLocked = false;
 
