@@ -694,8 +694,12 @@ export class AIManager {
             let nearestDrop = null;
             let minDropDistSq = Infinity;
 
-            const checkLimit = Math.min(25, activeDrops.length);
-            for (let dIdx = 0; dIdx < checkLimit; dIdx++) {
+            // ★ 【走査対象を最新25件へ】（2026-12-22 監査 L10 対応）
+            // 旧: 配列の先頭25件（最古）しか見ないため、古い肉片が滞留すると
+            // 新しい撃破肉片に反応できなかった。追加は末尾への push が基本の
+            // ため、末尾側25件（新しい順）を走査する。
+            const scanStart = Math.max(0, activeDrops.length - 25);
+            for (let dIdx = activeDrops.length - 1; dIdx >= scanStart; dIdx--) {
                 const drop = activeDrops[dIdx];
                 const ddx = drop.x - ai.x;
                 const ddy = drop.y - ai.y;

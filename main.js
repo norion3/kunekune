@@ -53,7 +53,9 @@ import {
     MAX_AIS,
     SAFE_INSET_TOP_GRAVITY,
     SAFE_INSET_TOP_WEB,
-    SNAKE_COLORS
+    SNAKE_COLORS,
+    calcDeathDropTotal,
+    KILL_ABSORB_RATE
 } from './constants.js';
 
 import { Sound } from './audio.js';
@@ -287,16 +289,21 @@ export const UIController = {
 
             const badgeText = isMe ? 'YOU' : (s.isAI ? '+' : `P${s.slot + 1}`);
             const displayName = s.isAI ? `プレイヤ ${s.slot + 1} (空き枠)` : (s.name || `プレイヤ ${s.slot + 1}`);
-            
+
+            // ★ 表示名・アイコンURLは他ユーザーの入力由来のため innerHTML 埋め込み前に
+            // 必ずエスケープする（2026-12-22 監査 M4 対応。danmaku.js と扱いを統一）
+            const safeDisplayName = Danmaku.escapeHTML(displayName);
+            const safePortrait = s.portrait ? Danmaku.escapeHTML(s.portrait) : '';
+
             const avatarHtml = (s.portrait && !s.isAI)
-                ? `<img src="${s.portrait}" alt="avatar" style="width: 24px; height: 24px; border-radius: 50%; object-fit: cover; border: 1.5px solid ${s.color};">`
+                ? `<img src="${safePortrait}" alt="avatar" style="width: 24px; height: 24px; border-radius: 50%; object-fit: cover; border: 1.5px solid ${s.color};">`
                 : `<div class="waiting-slot-badge" style="background-color: ${s.isAI ? 'rgba(56, 189, 248, 0.2)' : s.color}; border: 1.5px solid ${s.isAI ? 'rgba(56, 189, 248, 0.4)' : s.color}; color: ${s.isAI ? '#38bdf8' : '#ffffff'}; font-size: ${s.isAI ? '14px' : '10px'}; font-weight: 800;">${badgeText}</div>`;
 
             return `
                 <div class="waiting-slot" style="${s.isAI ? 'opacity: 0.65;' : ''}">
                     <div class="waiting-slot-left" style="min-width: 0; flex: 1; overflow: hidden;">
                         ${avatarHtml}
-                        <div class="waiting-slot-name" style="color: ${s.isAI ? '#94a3b8' : '#ffffff'}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${displayName} ${isMe ? '(あなた)' : ''}</div>
+                        <div class="waiting-slot-name" style="color: ${s.isAI ? '#94a3b8' : '#ffffff'}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${safeDisplayName} ${isMe ? '(あなた)' : ''}</div>
                     </div>
                     ${isCurrentHost ? '<div class="waiting-slot-host" style="flex-shrink: 0;">HOST</div>' : ''}
                 </div>
@@ -374,10 +381,37 @@ export function initGame(isRespawn = false, isExplicitRetry = false) {
         NetworkManager.slots[0].face = customFace;
     }
 
+    // ★ 【リスタート時の残留キュー・弾幕パージ】（2026-12-22 監査 L14 対応／
+    // 2026-12-22 デバッグで適用範囲を是正）
+    // 前試合の取得/ドロップイベントが新試合開始直後に送信され、新ワールドの
+    // 同座標の餌を消す経路と、前試合の弾幕が残る経路を塞ぐ。
+    // ※ 当初このパージは下の !isRespawn（フル初期化）ブロック内にあったため、
+    // リトライ（initGame(true, true) = リスポーン経路）では実行されず、弾幕と
+    // 保留キューが前試合から残り続けた。パージはワールド再生成を伴わない軽い
+    // 処理なので、フル初期化・リスポーンの全経路で必ず実行する。
+    // ※ purge() は送信インターバルまで止めるため、ここではキュー専用の
+    // purgePendingQueues() を使う（同期は止めない）。
+    if (typeof NetBroadcaster !== 'undefined' && typeof NetBroadcaster.purgePendingQueues === 'function') {
+        NetBroadcaster.purgePendingQueues();
+    }
+    if (typeof Danmaku !== 'undefined' && typeof Danmaku.clear === 'function') {
+        Danmaku.clear();
+    }
+
     if (!isRespawn) {
+        // ★ 【ソロ時のワールドシード多様化】（2026-12-22 監査 L9 対応）
+        // シードはルーム作成時にだけランダム化され、ソロでは既定値 12345678 の
+        // ままで毎回同じ餌配置になっていた。ソロのフル初期化時に限り再抽選する
+        // （マルチ時はホスト同期が前提のため一切触らない）。
+        if (!NetworkManager.isMultiplayerActive) {
+            NetworkManager.currentSeed = Math.floor(Math.random() * 90000000) + 10000000;
+        }
+
         remoteSnakes.clear();
         world.clear();
         collisionEngine.clear();
+
+        // （残留キュー・弾幕のパージは initGame 冒頭の全経路共通処理へ移動済み）
 
         allSnakes.length = 0;
         allSnakes.push(player);
@@ -586,7 +620,8 @@ NetworkManager.setCallbacks({
             const colorIdx = SNAKE_COLORS.indexOf(targetAI.color);
             const safeColorIdx = colorIdx >= 0 ? colorIdx : 0;
             const dropCount = Math.min(30, Math.max(10, Math.floor((targetAI.historyLength || 16) / 2)));
-            const totalVal = Math.min(2500, Math.max(100, Math.floor(targetAI.score * 0.25)));
+            // ★ 還元率は全経路統一の設計値（22%・100〜2,000pt）を使用（監査 H1 対応）
+            const totalVal = calcDeathDropTotal(targetAI.score);
 
             NetworkManager.queueDropCluster(
                 targetAI.x,
@@ -651,7 +686,8 @@ function handleGameOver(killer) {
     if (!overScreen) return;
 
     try {
-        const higherCount = allSnakes.filter(s => s && s !== player && (s.score || 0) > finalScore).length;
+        // ★ 順位算出はホスト配信のスロット別順位と揃え、死亡中の個体を除外する（監査 L8 対応）
+        const higherCount = allSnakes.filter(s => s && s !== player && !s.isDead && (s.score || 0) > finalScore).length;
         const exactRank = higherCount + 1;
         const duration = Math.floor((Date.now() - gameStartTime) / 1000);
 
@@ -746,7 +782,12 @@ function gameLoop() {
             }
 
             const timeSinceLastPacket = performance.now() - (remote.lastPacketTime || performance.now());
-            if (timeSinceLastPacket > 5000) {
+            // ★ 【AI代理のパケット飢餓による誤死亡の是正】（2026-12-22 監査 M5 対応）
+            // ホストのAIタプル送信はローテーション制（94体を巡回）で、遠方・低スコアの
+            // AIは5秒を超えて無送信になり得る。人間（10Hz自己送信）は従来どおり5秒、
+            // AI代理はローテーション周期より十分長い12秒に延長する。
+            const packetTimeoutMs = (slotIdx >= MAX_PLAYERS) ? 12000 : 5000;
+            if (timeSinceLastPacket > packetTimeoutMs) {
                 remote.die();
                 return;
             }
@@ -829,13 +870,56 @@ function gameLoop() {
             s.isVisible = (dx * dx + dy * dy) < (viewRange * viewRange);
         }
 
+        // =========================================================================
+        // ★ 【捕食アクティブ判定の分離】（2026-12-22 監査 H2 対応）
+        // 旧: 捕食判定は自端末カメラの可視（isVisible）基準だったため、ホスト端末では
+        // 「ゲストの近くにいるがホストのカメラ外のAI」が実食できず仮想成長もされず停滞し、
+        // ゲスト端末では代理AIがローカルで餌を食べてホストの世界と乖離していた。
+        // 新: 描画用の isVisible とは別に、捕食用の isFoodActive を算出する。
+        // ・ホスト／ソロ: 自カメラ圏内 OR いずれかの人間プレイヤーの視界圏内なら実食可
+        // ・ゲスト: 代理（他者・AI）の実食は行わず、自機のみ。代理の捕食はホストからの
+        // 　取得イベント（pk → removeFoodAt）で反映される
+        // =========================================================================
+        const isGuestTerm = NetworkManager.isMultiplayerActive && !NetworkManager.isHost;
+        if (!isGuestTerm) {
+            const humanAnchors = [player];
+            remoteSnakes.forEach((remote) => {
+                if (remote && remote.isHumanPlayer && !remote.isDead) {
+                    humanAnchors.push(remote);
+                }
+            });
+            const viewRangeSq = viewRange * viewRange;
+            for (let i = 0; i < allSnakes.length; i++) {
+                const s = allSnakes[i];
+                if (s.isVisible) {
+                    s.isFoodActive = true;
+                    continue;
+                }
+                let active = false;
+                for (let h = 0; h < humanAnchors.length; h++) {
+                    const anchor = humanAnchors[h];
+                    if (s === anchor) { active = true; break; }
+                    const adx = s.x - anchor.x;
+                    const ady = s.y - anchor.y;
+                    if ((adx * adx + ady * ady) < viewRangeSq) { active = true; break; }
+                }
+                s.isFoodActive = active;
+            }
+        }
+
         world.updateChunks(camCenter.x, camCenter.y, viewRange);
         world.updateParticles();
 
         for (let i = 0; i < allSnakes.length; i++) {
             const s = allSnakes[i];
-            if (s.isDead || !s.isVisible) continue;
-            
+            if (s.isDead) continue;
+            if (isGuestTerm) {
+                // ゲスト端末では代理の実食（リスト書き換え）を一切行わない
+                if (!s.isPlayer) continue;
+            } else if (!s.isFoodActive) {
+                continue;
+            }
+
             world.checkFoodConsumption(s, (eater, food, x, y) => {
                 if (eater.isPlayer) {
                     if (food.isBig) Sound.playEatBig();
@@ -877,7 +961,8 @@ function gameLoop() {
                 const colorIdx = SNAKE_COLORS.indexOf(victim.color);
                 const safeColorIdx = colorIdx >= 0 ? colorIdx : 0;
                 const dropCount = Math.min(30, Math.max(10, Math.floor((victim.historyLength || 16) / 2)));
-                const totalVal = Math.min(2500, Math.max(100, Math.floor(victim.score * 0.25)));
+                // ★ 還元率は全経路統一の設計値（22%・100〜2,000pt）を使用（監査 H1 対応）
+                const totalVal = calcDeathDropTotal(victim.score);
 
                 NetworkManager.queueDropCluster(
                     victim.x,
@@ -905,7 +990,12 @@ function gameLoop() {
             }
 
             if (killer && !killer.isDead) {
-                const absorbedScore = Math.max(120, Math.floor(victim.score * 0.18));
+                // ★ 【キル報酬の二重取り是正】（2026-12-22 監査 M2 対応）
+                // 旧: 吸収 max(120, 18%) ＋ 肉片30% で、被害者100ptでも220pt超が
+                // キラー周辺に無から生まれていた。新: 吸収18%（最低保証なし）＋
+                // 肉片22% ＝ 合計40%に収め、最低保証は肉片側の設計クランプ
+                // （100pt）のみとする。
+                const absorbedScore = Math.floor(victim.score * KILL_ABSORB_RATE);
                 killer.addScore(absorbedScore);
 
                 const isKillerHuman = Boolean(killer.isPlayer || killer.isHumanPlayer === true);
@@ -946,7 +1036,8 @@ function gameLoop() {
         if (frameCount % 10 === 0) {
             sortedSnakes = [...allSnakes].sort((a, b) => b.score - a.score);
             const myScore = player.score;
-            const higher = allSnakes.filter(s => s && s !== player && s.score > myScore).length;
+            // ★ 順位算出はホスト配信のスロット別順位と揃え、死亡中の個体を除外する（監査 L8 対応）
+            const higher = allSnakes.filter(s => s && s !== player && !s.isDead && s.score > myScore).length;
             const myRank = higher + 1;
             const totalAlive = sortedSnakes.filter(s => s && !s.isDead).length;
 
@@ -1031,7 +1122,7 @@ function gameLoop() {
                         <div style="display:flex; justify-content:space-between; align-items:center; color:${textColor}; font-weight:${s === player ? 'bold' : 'normal'}; font-size:12px; gap:6px;">
                             <div style="display:flex; align-items:center; min-width:0; flex:1; overflow:hidden;">
                                 <span style="display:inline-block; width:18px; flex-shrink:0; font-feature-settings:'tnum'; text-align:left;">${idx + 1}.</span>
-                                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;">${s.name}</span>
+                                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;">${Danmaku.escapeHTML(s.name || '')}</span>
                             </div>
                             <span style="font-feature-settings:'tnum'; text-align:right; font-weight:700; flex-shrink:0; margin-left:6px;">${formatScore(s.score)}</span>
                         </div>

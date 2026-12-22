@@ -284,6 +284,18 @@ export const NetBroadcaster = {
         this._pendingChats.length = 0;
     },
 
+    /**
+     * 保留中イベントキューだけを破棄する（送信インターバルは止めない）
+     * ★ ゲーム開始・リスタート（initGame）時に前試合の残留イベントが
+     * 新ワールドへ漏れるのを防ぐための専用パージ（2026-12-22 監査 L14 対応）
+     */
+    purgePendingQueues() {
+        this._pendingPicks.length = 0;
+        this._pendingDrops.length = 0;
+        this._pendingClusters.length = 0;
+        this._pendingChats.length = 0;
+    },
+
     sendCustomMessage(msgObj) {
         if (typeof window === 'undefined' || !window.AgentSDK || !window.AgentSDK.room || typeof window.AgentSDK.room.sendMessage !== 'function') return;
 

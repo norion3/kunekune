@@ -25,7 +25,7 @@
 // ・【ゼロアロケーション描画バケット維持】
 // ==============================================================================
 
-import { MAP_SIZE, GRID_SIZE, FOOD_COLORS } from './constants.js';
+import { MAP_SIZE, GRID_SIZE, FOOD_COLORS, calcDeathDropTotal } from './constants.js';
 import { NetworkManager } from './network.js';
 
 // 消費ビットマスクの最大キャッシュ保持チャンク数（メモリリーク防止 ＆ 長期エコシステム維持）
@@ -340,8 +340,9 @@ export class WorldManager {
      * =========================================================================
      * ★ 【超大型ボス撃破残骸の高密度凝縮（レイドボーナス化）】
      * 1. 撃破個数は最大38個を厳守（配列枠600件のパンク・描画負荷を完全防止）
-     * 2. スコア数万pt（ワールドボス等）の超巨体時は、1粒あたりの価値（val）を
-     * 　 最大400pt、粒サイズ（size）を最大18px（黄金特大オーラ）へ凝縮！
+     * 2. 総量は calcDeathDropTotal（22%・100〜2,000pt）の統一設計値とし、
+     * 　 個数が頭打ちの分、1粒あたりの価値（val）と粒サイズ（size）を
+     * 　 価値に応じて拡大する凝縮方式は維持する（size は最大18px）。
      * =========================================================================
      */
     spawnDeathDrop(snake) {
@@ -353,8 +354,11 @@ export class WorldManager {
         let dropCount = 8 + Math.floor(Math.min(30, Math.sqrt(victimScore) * 0.32 + histLen * 0.22));
         dropCount = Math.max(8, Math.min(38, dropCount));
 
-        // ★ 超大型ボス時は総ドロップ価値を最大15,000ptまで凝縮還元（通常上限2,500ptから解放）
-        const totalDropVal = Math.max(100, Math.min(15000, Math.floor(victimScore * 0.30)));
+        // ★ 【還元率の全経路統一】（2026-12-22 監査 H1 対応）
+        // 旧: ローカル生成だけ30%・上限15,000ptで、ホスト配布クラスタ（25%・2,500pt）等と
+        // 乖離していた。設計値22%・上限2,000pt（calcDeathDropTotal）に全経路で統一。
+        // 総量が小さくなった分、1粒あたりの凝縮（val・size の拡大式）はそのまま維持する。
+        const totalDropVal = calcDeathDropTotal(victimScore);
         const baseValPerDrop = Math.max(12, Math.floor(totalDropVal / dropCount));
 
         // ★ 1粒あたりのサイズも価値に応じてダイナミック拡大（最大18px）
@@ -400,54 +404,8 @@ export class WorldManager {
             });
         }
 
-        // =========================================================================
         // ★ 【肉片ドロップFIFOハードキャップ防護（MAX: 600件 ＆ 人間周辺保護間引き）】
-        // =========================================================================
-        if (this.dropFoods.length > MAX_DROP_FOODS) {
-            const overflow = this.dropFoods.length - MAX_DROP_FOODS;
-            
-            const humanCoords = [];
-            if (localPlayer && !localPlayer.isDead) {
-                humanCoords.push({ x: localPlayer.x, y: localPlayer.y });
-            }
-            if (typeof window !== 'undefined' && Array.isArray(window.allSnakesInstance)) {
-                const allS = window.allSnakesInstance;
-                for (let k = 0; k < allS.length; k++) {
-                    const s = allS[k];
-                    if (s && !s.isDead && s.isHumanPlayer && !s.isPlayer) {
-                        humanCoords.push({ x: s.x, y: s.y });
-                    }
-                }
-            }
-
-            const nearHumanLimitSq = 4500 * 4500;
-            let removedCount = 0;
-
-            if (humanCoords.length > 0) {
-                for (let i = 0; i < this.dropFoods.length && removedCount < overflow; i++) {
-                    const f = this.dropFoods[i];
-                    let isNearAnyHuman = false;
-                    for (let h = 0; h < humanCoords.length; h++) {
-                        const hCoord = humanCoords[h];
-                        const dSq = (f.x - hCoord.x) ** 2 + (f.y - hCoord.y) ** 2;
-                        if (dSq < nearHumanLimitSq) {
-                            isNearAnyHuman = true;
-                            break;
-                        }
-                    }
-
-                    if (!isNearAnyHuman) {
-                        this.dropFoods.splice(i, 1);
-                        i--;
-                        removedCount++;
-                    }
-                }
-            }
-
-            if (removedCount < overflow) {
-                this.dropFoods.splice(0, overflow - removedCount);
-            }
-        }
+        this.enforceDropFoodCap();
 
         for (let p = 0; p < 32; p++) {
             const pAngle = Math.random() * Math.PI * 2;
@@ -471,6 +429,65 @@ export class WorldManager {
                 }
             }
             this.particles.splice(0, overflowCount);
+        }
+    }
+
+    /**
+     * 肉片ドロップの保持上限（MAX_DROP_FOODS = 600）を強制する共通間引き
+     * =========================================================================
+     * ★ 【クラスタ受信経路の上限バイパス是正】（2026-12-22 監査 L5 対応）
+     * 旧来この間引きは spawnDeathDrop 内にしかなく、通信で届いた撃破クラスタ
+     * （net_handlers の onDropClusterSpawned）が直接 push する経路では上限を
+     * 超えて滞留し得た。共通メソッド化し、外部からの追加後にも呼べるようにする。
+     * 間引き規則は従来どおり「人間プレイヤー周辺（4,500px以内）は保護し、
+     * 遠方から先に捨て、不足分は古い順に捨てる」。
+     */
+    enforceDropFoodCap() {
+        if (this.dropFoods.length <= MAX_DROP_FOODS) return;
+
+        const overflow = this.dropFoods.length - MAX_DROP_FOODS;
+        const localPlayer = (typeof window !== 'undefined' && window.localPlayerInstance) ? window.localPlayerInstance : null;
+
+        const humanCoords = [];
+        if (localPlayer && !localPlayer.isDead) {
+            humanCoords.push({ x: localPlayer.x, y: localPlayer.y });
+        }
+        if (typeof window !== 'undefined' && Array.isArray(window.allSnakesInstance)) {
+            const allS = window.allSnakesInstance;
+            for (let k = 0; k < allS.length; k++) {
+                const s = allS[k];
+                if (s && !s.isDead && s.isHumanPlayer && !s.isPlayer) {
+                    humanCoords.push({ x: s.x, y: s.y });
+                }
+            }
+        }
+
+        const nearHumanLimitSq = 4500 * 4500;
+        let removedCount = 0;
+
+        if (humanCoords.length > 0) {
+            for (let i = 0; i < this.dropFoods.length && removedCount < overflow; i++) {
+                const f = this.dropFoods[i];
+                let isNearAnyHuman = false;
+                for (let h = 0; h < humanCoords.length; h++) {
+                    const hCoord = humanCoords[h];
+                    const dSq = (f.x - hCoord.x) ** 2 + (f.y - hCoord.y) ** 2;
+                    if (dSq < nearHumanLimitSq) {
+                        isNearAnyHuman = true;
+                        break;
+                    }
+                }
+
+                if (!isNearAnyHuman) {
+                    this.dropFoods.splice(i, 1);
+                    i--;
+                    removedCount++;
+                }
+            }
+        }
+
+        if (removedCount < overflow) {
+            this.dropFoods.splice(0, overflow - removedCount);
         }
     }
 
@@ -510,8 +527,16 @@ export class WorldManager {
                 for (let i = list.length - 1; i >= 0; i--) {
                     const f = list[i];
 
-                    if (!f.isBig && skipSmallProb > 0 && Math.random() < skipSmallProb) {
-                        continue;
+                    // ★ 【小餌スキップの決定論化】（2026-12-22 監査 L11 対応）
+                    // 旧: 毎フレーム Math.random() で再抽選するため、頭が重なっている
+                    // 数フレームのうちにほぼ確実に食べてしまい効果がなかったうえ、
+                    // 端末ごとに結果が変わる非決定性を持ち込んでいた。
+                    // 餌の座標ハッシュで固定判定し、全端末・全フレームで同じ結果にする。
+                    if (!f.isBig && skipSmallProb > 0) {
+                        const hash = (Math.imul(Math.floor(f.x), 73856093) ^ Math.imul(Math.floor(f.y), 19349663)) >>> 0;
+                        if ((hash % 1000) / 1000 < skipSmallProb) {
+                            continue;
+                        }
                     }
 
                     const minDist = headR + f.size;

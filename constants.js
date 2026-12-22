@@ -48,3 +48,27 @@ export const SNAKE_COLORS = [
 
 // 環境餌カラー
 export const FOOD_COLORS = ['#ffff99', '#99ffff', '#b3ff99', '#ffb3d9'];
+
+// ==============================================================================
+// ★ 【撃破時スコア還元の統一設計値】（2026-12-22 監査 H1/M2 対応）
+// 撃破時の肉片還元は経路（ローカル生成／ホスト配布クラスタ／退室時／ホスト移行時）
+// ごとに率・上限がバラバラで、ホスト端末だけ最大15,000pt分の肉片が出る等、
+// 端末間で経済が乖離していた。設計値「被害者スコアの約22%（100〜2,000ptに
+// クランプ）」へ全経路を統一し、総量計算を calcDeathDropTotal() に一本化する。
+// キル吸収（キラーへの直接加算）は肉片22%と合わせて合計40%に収まるよう18%とし、
+// 旧来の最低保証120pt（被害者100ptでも120ptが無から生まれるインフレ要因）は撤廃した。
+// ==============================================================================
+export const DEATH_DROP_RATE = 0.22;        // 肉片還元率（被害者スコア比）
+export const DEATH_DROP_MIN_TOTAL = 100;    // 肉片総量の下限保証
+export const DEATH_DROP_MAX_TOTAL = 2000;   // 肉片総量の上限
+export const KILL_ABSORB_RATE = 0.18;       // キル吸収率（キラーへの直接加算、最低保証なし）
+
+/**
+ * 撃破時肉片の総量を全経路共通の設計値で算出する
+ * @param {number} victimScore 被害者のスコア
+ * @returns {number} 肉片総量（100〜2,000pt）
+ */
+export function calcDeathDropTotal(victimScore) {
+    const v = Math.max(100, Math.floor(victimScore || 100));
+    return Math.min(DEATH_DROP_MAX_TOTAL, Math.max(DEATH_DROP_MIN_TOTAL, Math.floor(v * DEATH_DROP_RATE)));
+}

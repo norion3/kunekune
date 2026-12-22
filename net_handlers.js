@@ -33,7 +33,7 @@ import { NetworkManager } from './network.js';
 import { Menu } from './menu.js';
 import { Danmaku } from './danmaku.js';
 import { FACE_TYPES } from './net_protocol.js';
-import { SNAKE_COLORS, TOTAL_SNAKES, MAX_PLAYERS } from './constants.js';
+import { SNAKE_COLORS, TOTAL_SNAKES, MAX_PLAYERS, calcDeathDropTotal, KILL_ABSORB_RATE } from './constants.js';
 
 // 表情タイプの同期用定義（ai.js と完全一致）
 const AI_FACES = ['normal', 'angry', 'happy', 'cool', 'cute'];
@@ -115,7 +115,8 @@ export function setupNetworkHandlers(ctx) {
                             if (victimSnake && victimSnake.score) {
                                 victimScore = victimSnake.score;
                             }
-                            const absorbedScore = Math.max(120, Math.floor(victimScore * 0.18));
+                            // ★ 吸収は main.js の onKill と同じく18%・最低保証なしに統一（監査 M2 対応）
+                            const absorbedScore = Math.floor(victimScore * KILL_ABSORB_RATE);
 
                             if (myPlayer && !myPlayer.isDead) {
                                 myPlayer.addScore(absorbedScore);
@@ -334,7 +335,8 @@ export function setupNetworkHandlers(ctx) {
                     const colorIdx = SNAKE_COLORS.indexOf(remote.color);
                     const safeColorIdx = colorIdx >= 0 ? colorIdx : 0;
                     const dropCount = Math.min(30, Math.max(10, Math.floor((remote.historyLength || 16) / 2)));
-                    const totalVal = Math.min(2500, Math.max(100, Math.floor(remote.score * 0.25)));
+                    // ★ 還元率は全経路統一の設計値（22%・100〜2,000pt）を使用（監査 H1 対応）
+                    const totalVal = calcDeathDropTotal(remote.score);
 
                     NetworkManager.queueDropCluster(
                         remote.x,
@@ -346,8 +348,17 @@ export function setupNetworkHandlers(ctx) {
                 }
                 remote.die();
             } else if (!data.isDead && remote.isDead) {
+                // ★ 【復活処理の是正】（2026-12-22 監査 M5 対応）
+                // 旧: reset() で復活させていたため、パケット飢餓で誤死亡したAIにも
+                // スポーン無敵3秒と胴体リセットが付いてしまっていた。
+                // 新: 死亡フラグ解除＋座標スナップ（胴体は shiftHistory で平行移動）に
+                // 留め、無敵は付与しない。スコア・キル数は直後のタプル適用で上書きされる。
                 remote.isDead = false;
-                remote.reset(data.x, data.y);
+                remote._hasBeenKilled = false;
+                remote.invulnerableTimer = 0;
+                remote.shiftHistory(dx, dy);
+                remote.x = data.x;
+                remote.y = data.y;
             }
 
             if (data.isInvulnerable) {
@@ -459,7 +470,7 @@ export function setupNetworkHandlers(ctx) {
                         <div style="display:flex; justify-content:space-between; align-items:center; color:${textColor}; font-weight:${isMe ? 'bold' : 'normal'}; font-size:12px; gap:6px;">
                             <div style="display:flex; align-items:center; min-width:0; flex:1; overflow:hidden;">
                                 <span style="display:inline-block; width:18px; flex-shrink:0; font-feature-settings:'tnum'; text-align:left;">${idx + 1}.</span>
-                                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;">${item.name}</span>
+                                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;">${Danmaku.escapeHTML(item.name || '')}</span>
                             </div>
                             <span style="font-feature-settings:'tnum'; text-align:right; font-weight:700; flex-shrink:0; margin-left:6px;">${formatScore(item.score)}</span>
                         </div>
@@ -523,8 +534,14 @@ export function setupNetworkHandlers(ctx) {
                     val: valPerDrop,
                     size: 7,
                     isBig: true,
-                    color: color
+                    color: color,
+                    spawnTime: performance.now()
                 });
+            }
+
+            // ★ クラスタ経路も肉片保持上限（600件）の間引きを通す（2026-12-22 監査 L5 対応）
+            if (typeof world.enforceDropFoodCap === 'function') {
+                world.enforceDropFoodCap();
             }
         },
 
