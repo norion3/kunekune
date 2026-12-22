@@ -16,6 +16,7 @@
 // ==============================================================================
 
 import { SNAKE_COLORS, TOTAL_SNAKES } from './constants.js';
+import { Danmaku } from './danmaku.js';
 
 // ==============================================================================
 // 接続中・非同期処理保護オーバーレイ (EntryShield)
@@ -82,7 +83,8 @@ export const EntryShield = {
 export function updateLobbyGreeting(userName) {
     const greetingEl = document.getElementById('lobby-greeting');
     if (greetingEl && userName && userName !== 'あなた') {
-        greetingEl.innerHTML = `ようこそ <strong style="color:#ffdd00;">${userName}</strong> さん`;
+        // ★ ユーザー名は外部入力由来のため innerHTML 埋め込み前にエスケープ（監査 M4 対応）
+        greetingEl.innerHTML = `ようこそ <strong style="color:#ffdd00;">${Danmaku.escapeHTML(userName)}</strong> さん`;
     }
 }
 

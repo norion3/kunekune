@@ -36,7 +36,7 @@ import { NetBroadcaster } from './net_broadcaster.js';
 import { Danmaku } from './danmaku.js';
 import { Menu } from './menu.js';
 import { updateLobbyGreeting } from './dom.js';
-import { SNAKE_COLORS, MAX_PLAYERS, MAX_AIS } from './constants.js';
+import { SNAKE_COLORS, MAX_PLAYERS, MAX_AIS, calcDeathDropTotal } from './constants.js';
 
 /**
  * 直前に退出・解散したルームIDのキャッシュ（ゴースト部屋表示防止用）
@@ -659,7 +659,8 @@ export const NetworkManager = {
                     const colorIdx = SNAKE_COLORS.indexOf(victimSnake.color);
                     const safeColorIdx = colorIdx >= 0 ? colorIdx : 0;
                     const dropCount = Math.min(25, Math.max(10, Math.floor((victimSnake.historyLength || 16) / 2)));
-                    const totalVal = Math.min(2000, Math.max(100, Math.floor(victimSnake.score * 0.22)));
+                    // ★ 還元率は全経路統一の設計値（22%・100〜2,000pt）を使用（監査 H1 対応）
+                    const totalVal = calcDeathDropTotal(victimSnake.score);
 
                     this.queueDropCluster(
                         victimSnake.x,

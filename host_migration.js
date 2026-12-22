@@ -12,7 +12,7 @@
 // ==============================================================================
 
 import { Snake } from './snake.js';
-import { MAX_PLAYERS, MAX_AIS, MAP_SIZE, SNAKE_COLORS } from './constants.js';
+import { MAX_PLAYERS, MAX_AIS, MAP_SIZE, SNAKE_COLORS, calcDeathDropTotal } from './constants.js';
 
 /**
  * ホスト切断時の自律ホスト昇格・世界線引継ぎ処理
@@ -39,7 +39,8 @@ export function handleHostMigration(ctx) {
             const colorIdx = SNAKE_COLORS.indexOf(oldHost.color);
             const safeColorIdx = colorIdx >= 0 ? colorIdx : 0;
             const dropCount = Math.min(30, Math.max(12, Math.floor((oldHost.historyLength || 16) / 2)));
-            const totalVal = Math.min(3000, Math.max(150, Math.floor(oldHost.score * 0.28)));
+            // ★ 還元率は全経路統一の設計値（22%・100〜2,000pt）を使用（監査 H1 対応）
+            const totalVal = calcDeathDropTotal(oldHost.score);
             NetworkManager.queueDropCluster(oldHost.x, oldHost.y, totalVal, dropCount, safeColorIdx);
         }
         remoteSnakes.delete(0);
@@ -50,6 +51,7 @@ export function handleHostMigration(ctx) {
     }
 
     // 2. リモートから受信していた通常AI（Slot 6〜）のスナップショット収集
+    // ★ キル数も引き継ぐ（タプルで同期されている範囲は保存する。監査 M3 対応）
     const oldAiSnapshots = new Map();
     for (const [slot, remote] of remoteSnakes.entries()) {
         if (slot >= MAX_PLAYERS && remote && !remote.isDead) {
@@ -59,7 +61,8 @@ export function handleHostMigration(ctx) {
                 score: remote.score,
                 angle: remote.angle,
                 color: remote.color,
-                face: remote.face
+                face: remote.face,
+                kills: remote.kills || 0
             });
         }
     }
@@ -92,7 +95,26 @@ export function handleHostMigration(ctx) {
             ai.targetAngle = snap.angle;
             ai.color = snap.color || ai.color;
             ai.face = snap.face || ai.face;
+            ai.kills = snap.kills || 0;
             ai.recalculateSize();
+
+            // =========================================================================
+            // ★ 【ペルソナのスコア階層による再推定】（2026-12-22 監査 M3 対応）
+            // ペルソナ自体はタプルで同期されておらず新ホストは知り得ないため、
+            // aiManager.init() の再抽選のままだと育った個体が forager 扱いに
+            // なり得た。ai.js の仮想成長上限の階層（12,000pt=ボス級 cruiser /
+            // 5,000pt=中堅 hunter）に合わせ、スコアが階層を超えている個体は
+            // ペルソナを階層側へ引き上げる近似復元を行う（正確な引継ぎには
+            // プロトコル拡張が必要で、そちらは要判断として残す）。
+            // =========================================================================
+            const meta = aiManager.aiMeta[i];
+            if (meta) {
+                if (snap.score >= 12000 && meta.persona !== 'colossus') {
+                    meta.persona = 'cruiser';
+                } else if (snap.score >= 5000 && (meta.persona === 'forager' || meta.persona === 'timid')) {
+                    meta.persona = 'hunter';
+                }
+            }
         }
     }
 
@@ -102,7 +124,8 @@ export function handleHostMigration(ctx) {
         const slotData = NetworkManager.slots[i];
         if (slotData && slotData.isAI) {
             const dummyId = MAX_AIS + i + 1;
-            const aiSnake = new Snake(false, dummyId, slotData.name || `CPU ${i + 1}`, slotData.color, 'normal');
+            // ★ フォールバック名は他経路と揃えて CPU ${dummyId}（96〜100）表記に統一（監査 M3 対応）
+            const aiSnake = new Snake(false, dummyId, slotData.name || `CPU ${dummyId}`, slotData.color, 'normal');
 
             // ゲスト時代に受信していたリモート情報があれば引き継ぐ
             const existingRemote = remoteSnakes.get(i);
@@ -115,6 +138,7 @@ export function handleHostMigration(ctx) {
                 aiSnake.x = existingRemote.x;
                 aiSnake.y = existingRemote.y;
                 aiSnake.score = existingRemote.score;
+                aiSnake.kills = existingRemote.kills || 0;
                 aiSnake.angle = existingRemote.angle;
                 aiSnake.targetAngle = existingRemote.angle;
                 aiSnake.color = existingRemote.color || aiSnake.color;

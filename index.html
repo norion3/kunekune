@@ -5,8 +5,35 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>くねくねバトル オンライン</title>
 
+    <!--
+      ★ 【開発確認用 AgentSDK モック読み込み】（2026-12-22 追加）
+      ?mock=1 を付けた場合のみ、本物SDKより先にローカルのモックSDK
+      （agentsdk_mock.js）を読み込み、後段で window.AgentSDK をモックへ差し替える。
+      モック本体はゲーム非依存の汎用資産として別置きされており、このリポジトリには
+      含まれない（検証時に agentsdk_mock.js をこのフォルダへ配置して使う）。
+      配置されていない場合は警告を出して通常動作（本物SDK／スタンドアロン）へ戻る。
+      本番経路（gravity_loader.html → 本物CDNのSDK）には一切影響しない。
+    -->
+    <script>
+        window.__USE_MOCK_SDK__ = new URLSearchParams(window.location.search).has('mock');
+        if (window.__USE_MOCK_SDK__) {
+            document.write('<script src="./agentsdk_mock.js"><\/script>');
+        }
+    </script>
+
     <!-- GRAVITY公式AgentSDKライブラリ -->
     <script src="https://cdn.gravity.place/fe/sdk/index-1.0.2.min.js"></script>
+
+    <script>
+        if (window.__USE_MOCK_SDK__) {
+            if (window.__MockAgentSDK__) {
+                window.AgentSDK = window.__MockAgentSDK__;
+                console.log('[MockSDK] AgentSDK をローカルモックへ差し替えました（開発確認用）');
+            } else {
+                console.warn('[MockSDK] ?mock が指定されましたが agentsdk_mock.js が見つかりません。通常動作を継続します。');
+            }
+        }
+    </script>
 
     <style>
         /* DOMマウント前の白フラッシュおよびスクロールバウンス完全防止 */
@@ -27,6 +54,27 @@
 </head>
 <body>
     <!-- 自律DOMマウントのため、bodyは空の状態でmain.jsを実行 -->
-    <script type="module" src="./main.js"></script>
+    <!--
+      ★ 【開発検証用ブランチ切替】（2026-12-22 追加、bom/donki の ?branch= 方式）
+      ?branch=<ブランチ名またはコミットSHA> 指定時のみ、jsDelivr 経由で指定ブランチの
+      main.js を読み込む。未指定時は従来どおり相対パスの ./main.js（本番配信）。
+      ブランチ指定は英数字・ドット・ハイフン・アンダースコア・スラッシュのみ許可し、
+      不正値は本番へフォールバックする（任意URL注入防止）。
+    -->
+    <script type="module">
+        const branchParam = new URLSearchParams(window.location.search).get('branch') || '';
+        const isValidBranch = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(branchParam)
+            && !branchParam.includes('..')
+            && !branchParam.includes('//')
+            && !branchParam.endsWith('/')
+            && !branchParam.endsWith('.');
+        const entryUrl = isValidBranch
+            ? `https://cdn.jsdelivr.net/gh/norion3/kunekune@${branchParam}/main.js?v=${Date.now()}`
+            : './main.js';
+
+        import(entryUrl).catch((err) => {
+            console.error('[IndexLoader] Failed to load main.js:', err);
+        });
+    </script>
 </body>
 </html>

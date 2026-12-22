@@ -451,6 +451,11 @@ export class MenuManager {
             const portraitUrl = isAssigned ? (slotData ? (slotData.portrait || '') : '') : '';
             const targetUid = isAssigned ? (slotData ? slotData.userId : null) : null;
 
+            // ★ 表示名・アイコンURLは他ユーザーの入力由来のため innerHTML 埋め込み前に
+            // 必ずエスケープする（2026-12-22 監査 M4 対応。danmaku.js と扱いを統一）
+            const safeDisplayName = Danmaku.escapeHTML(displayName);
+            const safePortraitUrl = portraitUrl ? Danmaku.escapeHTML(portraitUrl) : '';
+
             const row = document.createElement('div');
             row.className = 'participant-row';
             row.style.cssText = `
@@ -469,7 +474,7 @@ export class MenuManager {
             let avatarHtml = '';
             if (portraitUrl) {
                 avatarHtml = `
-                    <img src="${portraitUrl}" alt="Avatar" style="
+                    <img src="${safePortraitUrl}" alt="Avatar" style="
                         width: 36px;
                         height: 36px;
                         border-radius: 50%;
@@ -481,7 +486,7 @@ export class MenuManager {
                     ">
                 `;
             } else {
-                const badgeInitial = isAssigned ? displayName.charAt(0) : '+';
+                const badgeInitial = isAssigned ? Danmaku.escapeHTML(displayName.charAt(0)) : '+';
                 avatarHtml = `
                     <div class="participant-avatar" style="
                         width: 36px;
@@ -524,7 +529,7 @@ export class MenuManager {
                 ${avatarHtml}
                 <div class="participant-info" style="flex: 1; text-align: left; overflow: hidden;">
                     <div class="participant-name" style="color: ${isAssigned ? '#ffffff' : '#94a3b8'}; font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center;">
-                        <span>${displayName}</span>
+                        <span>${safeDisplayName}</span>
                         ${meBadgeHtml}
                         ${hostBadgeHtml}
                     </div>

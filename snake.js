@@ -148,7 +148,10 @@ export class Snake {
      * サイズ＆体長計算
      * =========================================================================
      * ★ 【巨獣化太さ特化スケール ＆ 描画FPS保護節数ハードキャップ】
-     * 1. 節数（targetLength）は最大「95節」で厳格に頭打ちにし、パス描画命令の激増を阻止
+     * 1. 節数（targetLength）は最大「120節」で頭打ち（2026-12-22 ユーザー決定で
+     * 　 95節から引き上げ。到達スコアは約27,500ptで、届くのはボス級のみ。
+     * 　 成長式 10 + score^0.54 × 0.44 自体は不変。描画量の増加は draw() の
+     * 　 ズーム連動LoD間引きで吸収する）
      * 2. 頭部・胴体太さ（size）はスコアに応じて最大 65px まで成長（画面の半分を塞ぐ巨獣感）
      * =========================================================================
      */
@@ -157,7 +160,7 @@ export class Snake {
         this.size = Math.min(65.0, rawSize);
 
         const rawLength = 10 + Math.floor(Math.pow(this.score, 0.54) * 0.44);
-        this.targetLength = Math.min(95, rawLength);
+        this.targetLength = Math.min(120, rawLength);
 
         if (this.size > this.maxSize) this.maxSize = this.size;
     }
@@ -235,24 +238,42 @@ export class Snake {
                     const dropX = Math.max(margin, Math.min(MAP_SIZE - margin, tailPt.x + (Math.random() - 0.5) * 10));
                     const dropY = Math.max(margin, Math.min(MAP_SIZE - margin, tailPt.y + (Math.random() - 0.5) * 10));
 
-                    // 1. マルチプレイ時は他走者へ向けて送信キューに登録
-                    if (this.isPlayer && typeof window !== 'undefined' && window.NetworkManager && window.NetworkManager.isMultiplayerActive) {
-                        const colorIdx = Math.max(0, SNAKE_COLORS.indexOf(this.color));
-                        window.NetworkManager.queueDropFood(dropX, dropY, 2.5, colorIdx);
-                    }
+                    // =========================================================================
+                    // ★ 【ブースト肉片の権威端末一本化】（2026-12-22 監査 M1 対応）
+                    // 旧: ローカルワールドへの push が無条件で、リモート代理（他プレイヤー・
+                    // ゲスト端末のAI）についても各端末が位置のばらつく肉片を独立生成し、
+                    // ホスト端末ではゲスト本人の分が dp 送信分と二重に生えていた。
+                    // 新: 実体の生成は「その個体の権威端末」だけが行う。
+                    // 　・自機 → 自端末（従来どおりキュー送信＋ローカル即時追加）
+                    // 　・AI → ホスト端末（ソロ含む）。ホストは dp キューにも登録し、
+                    // 　　ゲストは送信経由でのみ受け取る（代理シミュレーションでは生成しない）
+                    // 　・他プレイヤーの代理 → 生成しない（本人の端末からの dp を待つ）
+                    // =========================================================================
+                    const nm = (typeof window !== 'undefined') ? window.NetworkManager : null;
+                    const isMp = Boolean(nm && nm.isMultiplayerActive);
+                    const isHostSide = !isMp || Boolean(nm.isHost);
+                    const isAuthority = this.isPlayer || (isHostSide && !this.isHumanPlayer);
 
-                    // 2. 自機の画面にも即座に肉片オブジェクトを追加（描画の非対称を根絶）
-                    if (typeof window !== 'undefined' && window.currentWorldInstance && window.currentWorldInstance.dropFoods) {
-                        window.currentWorldInstance.dropFoods.push({
-                            x: dropX,
-                            y: dropY,
-                            val: 2.5,
-                            size: 4.5,
-                            isBig: true,
-                            isLargeAura: false,
-                            color: this.color,
-                            spawnTime: performance.now()
-                        });
+                    if (isAuthority) {
+                        // 1. マルチプレイ時は他走者へ向けて送信キューに登録
+                        if (isMp) {
+                            const colorIdx = Math.max(0, SNAKE_COLORS.indexOf(this.color));
+                            nm.queueDropFood(dropX, dropY, 2.5, colorIdx);
+                        }
+
+                        // 2. 自機の画面にも即座に肉片オブジェクトを追加（描画の非対称を根絶）
+                        if (typeof window !== 'undefined' && window.currentWorldInstance && window.currentWorldInstance.dropFoods) {
+                            window.currentWorldInstance.dropFoods.push({
+                                x: dropX,
+                                y: dropY,
+                                val: 2.5,
+                                size: 4.5,
+                                isBig: true,
+                                isLargeAura: false,
+                                color: this.color,
+                                spawnTime: performance.now()
+                            });
+                        }
                     }
                 }
             }
@@ -381,11 +402,21 @@ export class Snake {
             ? ((Math.floor(Date.now() / 100) % 2 === 0) ? 0.45 : 0.85)
             : 1.0;
 
+        // =========================================================================
+        // ★ 【ズーム連動の節描画LoD】（2026-12-22 監査 M6 対応）
+        // 広域ズームアウト時は可視スネーク数が跳ね上がるため、節の間引き描画と
+        // 影層の省略で Canvas 描画命令数を抑える。節間隔は size×0.58 のため、
+        // 3節おきでも節間距離は size×1.74 に収まり胴体の連続性は保たれる。
+        // =========================================================================
+        const drawStep = cameraScale >= 0.45 ? 1 : (cameraScale >= 0.28 ? 2 : 3);
+        const skipShadowLayer = cameraScale < 0.28;
+
         // 1. 【第1層：立体アンダーエッジ（シャドウ輪郭）】
+        if (!skipShadowLayer) {
         ctx.globalAlpha = 0.35 * invulnAlpha;
         ctx.fillStyle = '#060212';
         ctx.beginPath();
-        for (let i = histLen - 1; i >= 0; i--) {
+        for (let i = histLen - 1; i >= 0; i -= drawStep) {
             const idx = (this.headIdx + i) % MAX_HISTORY;
             const pt = this.history[idx];
             if (!pt) continue;
@@ -403,6 +434,7 @@ export class Snake {
             ctx.arc(drawX, drawY, segmentRadius, 0, Math.PI * 2);
         }
         ctx.fill();
+        }
 
         // 2. 【第2層：メイン生体ボディ（ウロコ重なりスタッキング）】
         ctx.globalAlpha = 0.88 * invulnAlpha;
@@ -410,7 +442,8 @@ export class Snake {
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.28)';
         ctx.lineWidth = Math.max(1.0, this.size * 0.08);
 
-        for (let i = histLen - 1; i >= 0; i--) {
+        let bodyDrawCount = 0;
+        for (let i = histLen - 1; i >= 0; i -= drawStep) {
             const idx = (this.headIdx + i) % MAX_HISTORY;
             const pt = this.history[idx];
             if (!pt) continue;
@@ -427,9 +460,10 @@ export class Snake {
             ctx.beginPath();
             ctx.arc(drawX, drawY, segmentRadius, 0, Math.PI * 2);
             ctx.fill();
-            if (i % 2 === 0 && i !== 0) {
+            if (bodyDrawCount % 2 === 0 && i !== 0) {
                 ctx.stroke();
             }
+            bodyDrawCount++;
         }
 
         // =========================================================================
@@ -450,7 +484,7 @@ export class Snake {
             const maxSegDist = this.size * 2.2; // 3.5 ➔ 2.2 へ適正化（過剰な直線引き伸ばしを防止）
             const maxSegDistSq = maxSegDist * maxSegDist;
 
-            for (let i = histLen - 1; i >= 0; i--) {
+            for (let i = histLen - 1; i >= 0; i -= drawStep) {
                 const idx = (this.headIdx + i) % MAX_HISTORY;
                 const pt = this.history[idx];
                 if (!pt) continue;

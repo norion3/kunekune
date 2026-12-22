@@ -195,6 +195,23 @@ export class SpatialCollisionEngine {
                 const minHeadDist = sA.size + sB.size;
                 const minHeadDistSq = minHeadDist * minHeadDist;
 
+                // =========================================================================
+                // ★ 【広域フェーズ（粗い距離カリング）】（2026-12-22 監査 L1 対応）
+                // 線分上の任意の点 p は |p| >= |終点| - 線分長 を満たすため、終点が
+                // (minHeadDist + 線分長) より遠ければ、最近接点が minHeadDist 以内に
+                // 入ることは数学的にあり得ない。遠方ペアの CCD 計算（除算・
+                // クランプ）を早期棄却し、全ペア走査の定常コストを大幅に削る。
+                // 点判定フォールバック（終点のみ使用）の結果も変わらない
+                // （終点が minHeadDist 以内なら棄却条件を満たさないため）。
+                // =========================================================================
+                {
+                    const reach = minHeadDist + Math.sqrt(relLenSq);
+                    const relEndDistSq = relEndX * relEndX + relEndY * relEndY;
+                    if (relEndDistSq > reach * reach) {
+                        continue;
+                    }
+                }
+
                 let closestDistSq = 0;
                 let evalDx = relEndX;
                 let evalDy = relEndY;
